@@ -78,79 +78,100 @@ export function getValoresDRE(planoDeContas: ContaContabil[], saldosBrutos: Map<
 
 export function calcularSaldos(
   planoDeContas: ContaContabil[],
-  lancamentos: LancamentoContabil[] // Expects all non-deleted lancamentos for a BP
+  lancamentos: LancamentoContabil[] // Expects all non-deleted lancamentos
 ): Map<string, number> {
-  
-  // Step 1: Create presentation map and initialize analytical accounts from raw balances
-  const saldosApresentacao = new Map<string, number>();
-  const saldosBrutosTotais = calcularSaldosBrutos(planoDeContas, lancamentos);
+  const apuracaoJaRealizada = lancamentos.some(l => l.isEncerramento);
 
+  // Step 1: Calculate the raw balance (Debit - Credit) for every analytical account based on the provided entries.
+  const saldosBrutos = calcularSaldosBrutos(planoDeContas, lancamentos);
+
+  // Step 2: Prepare a map for presentation balances. Initialize all accounts to 0.
+  const saldosApresentacao = new Map<string, number>();
+  planoDeContas.forEach(c => saldosApresentacao.set(c.id, 0));
+  
+  // Step 3: Populate and format the balances for all ANALYTICAL accounts.
+  // The value in this map must have the correct sign for aggregation (+ for normal, - for redutoras).
   planoDeContas.forEach(conta => {
     if (conta.tipo === TipoConta.ANALITICA) {
-      const saldoBruto = saldosBrutosTotais.get(conta.id) || 0;
-      let saldoFinal = saldoBruto;
+      const isPatrimonial = [NaturezaConta.ATIVO, NaturezaConta.PASSIVO, NaturezaConta.PL].includes(conta.natureza);
       
-      // Flip sign for presentation on normal credit accounts. Contra-accounts keep their sign.
-      const isNormalCreditNature = [NaturezaConta.PASSIVO, NaturezaConta.PL, NaturezaConta.RECEITA].includes(conta.natureza);
-      if (isNormalCreditNature && !conta.isRedutora) {
-        saldoFinal *= -1;
-      }
-      
-      saldosApresentacao.set(conta.id, saldoFinal);
-    } else {
-      saldosApresentacao.set(conta.id, 0);
+      if (isPatrimonial) {
+        const saldoBruto = saldosBrutos.get(conta.id) || 0;
+        
+        if (conta.isRedutora) {
+          // A redutora (e.g., de Ativo) has a credit balance, so saldoBruto (D-C) is negative.
+          // We want it to be negative in the final map to subtract from its parent. So, no change.
+          saldosApresentacao.set(conta.id, saldoBruto);
+        } else if ([NaturezaConta.PASSIVO, NaturezaConta.PL].includes(conta.natureza)) {
+          // A standard Passivo/PL has a credit balance, so saldoBruto (D-C) is negative.
+          // We want to show it as a positive number for display, but for aggregation it should represent a credit.
+          // Let's make all credit balances positive for display and handle redutoras during aggregation.
+          // Correction: The simplest way is to ensure the sign is correct for direct summation.
+          // Passivo/PL must add to the total, so their presentation value should be positive.
+          saldosApresentacao.set(conta.id, -saldoBruto);
+        } else { // Ativo
+          // A standard Ativo has a debit balance, so saldoBruto (D-C) is positive.
+          // We want to show it as a positive number. So, no change.
+          saldosApresentacao.set(conta.id, saldoBruto);
+        }
+      } 
+      // P&L accounts will remain 0, which is correct for the Balance Sheet.
     }
   });
 
-  // Step 2: If the period is unclosed, calculate the P&L and add it to equity.
-  // This is the key step to make the BP balance before formal closing entries.
-  const isFechado = lancamentos.some(l => l.isEncerramento);
-  if (!isFechado) {
-    const lancamentosPeriodo = lancamentos.filter(l => !l.isEncerramento);
-    const saldosBrutosPeriodo = calcularSaldosBrutos(planoDeContas, lancamentosPeriodo);
-    const dreValues = getValoresDRE(planoDeContas, saldosBrutosPeriodo);
-    const lucroLiquidoPeriodo = dreValues.lucroLiquido;
+  // Step 4: If the period is still open, we must simulate the closing of P&L accounts into Equity.
+  if (!apuracaoJaRealizada) {
+    const closedPeriods = new Set(lancamentos
+        .map(l => l.periodoApuracao)
+        .filter((p): p is string => !!p)
+    );
+
+    const lancamentosPeriodo = lancamentos.filter(l => {
+        if (l.isEncerramento) return false;
+        const lancamentoPeriodo = l.data.substring(0, 7);
+        return !closedPeriods.has(lancamentoPeriodo);
+    });
     
-    // Add result to "Lucros Acumulados"
-    const lucrosAccount = planoDeContas.find(c => c.codigo === '3.2.1.01');
+    const saldosBrutosPeriodo = calcularSaldosBrutos(planoDeContas, lancamentosPeriodo);
+    const dre = getValoresDRE(planoDeContas, saldosBrutosPeriodo);
+    const lucroLiquido = dre.lucroLiquido;
+
+    const lucrosAccount = planoDeContas.find(c => c.codigo === '3.2.1.01'); // Lucros Acumulados
     if (lucrosAccount) {
-      const saldoAtual = saldosApresentacao.get(lucrosAccount.id) || 0;
-      saldosApresentacao.set(lucrosAccount.id, saldoAtual + lucroLiquidoPeriodo);
+        const saldoAtual = saldosApresentacao.get(lucrosAccount.id) || 0;
+        // A profit increases Equity (positive value), a loss decreases it (negative value).
+        saldosApresentacao.set(lucrosAccount.id, saldoAtual + lucroLiquido);
     }
   }
 
-  // Step 3: Aggregate balances from children to parents in a deterministic, bottom-up order.
+  // Step 5: Aggregate balances from children to parents, starting from the deepest accounts.
   const idToContaMap = new Map(planoDeContas.map(c => [c.id, c]));
-
-  // Create a sorted list of accounts, from deepest to shallowest.
   const contasPorProfundidade = planoDeContas
     .map(conta => {
       let profundidade = 0;
       let current = conta;
       while (current.paiId) {
         const pai = idToContaMap.get(current.paiId);
-        // Safety break for circular dependencies or orphaned accounts
-        if (!pai || profundidade > 50) { 
-            profundidade = 999; // Put malformed accounts last to avoid breaking the logic
-            break;
+        if (!pai || profundidade > 50) { // Safety break for circular refs
+          profundidade = 999;
+          break;
         }
         current = pai;
         profundidade++;
       }
       return { ...conta, profundidade };
     })
-    .sort((a, b) => b.profundidade - a.profundidade); // Sort deepest first
+    .sort((a, b) => b.profundidade - a.profundidade);
 
-  // Iterate through the sorted accounts (deepest first) and add each account's balance to its parent.
-  // This ensures that when a parent is processed, all of its descendants have already been processed.
   contasPorProfundidade.forEach(conta => {
     if (conta.paiId) {
       const saldoFilho = saldosApresentacao.get(conta.id) || 0;
       const saldoPaiAtual = saldosApresentacao.get(conta.paiId) || 0;
+      // Because redutoras now have a negative value, simple addition works correctly.
       saldosApresentacao.set(conta.paiId, saldoPaiAtual + saldoFilho);
     }
   });
-  
+
   return saldosApresentacao;
 }
 
@@ -204,8 +225,18 @@ export const formatCurrency = (value: number) => {
 };
 
 export function calcularResultadoExercicio(empresa: Empresa): number {
-    const lancamentosValidos = empresa.lancamentos.filter(l => !l.isDeleted && !l.isEncerramento);
-    const saldosBrutos = calcularSaldosBrutos(empresa.planoDeContas, lancamentosValidos);
+    const closedPeriods = new Set(empresa.lancamentos
+        .map(l => l.periodoApuracao)
+        .filter((p): p is string => !!p)
+    );
+
+    const lancamentosPeriodoAtual = empresa.lancamentos.filter(l => {
+        if (l.isDeleted || l.isEncerramento) return false;
+        const lancamentoPeriodo = l.data.substring(0, 7);
+        return !closedPeriods.has(lancamentoPeriodo);
+    });
+    
+    const saldosBrutos = calcularSaldosBrutos(empresa.planoDeContas, lancamentosPeriodoAtual);
     const dre = getValoresDRE(empresa.planoDeContas, saldosBrutos);
     return dre.lucroLiquido;
 }

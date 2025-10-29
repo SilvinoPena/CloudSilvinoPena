@@ -1,3 +1,5 @@
+
+
 export enum NaturezaConta {
   ATIVO = 'Ativo',
   PASSIVO = 'Passivo',
@@ -69,6 +71,7 @@ export interface LancamentoContabil {
   comprovantePdf?: string; // Armazena a string base64 do PDF
   isDeleted?: boolean; // Para exclusão lógica
   isEncerramento?: boolean; // Para identificar lançamentos de apuração/fechamento
+  periodoApuracao?: string; // YYYY-MM, to identify which closing this belongs to
 }
 
 export interface Empresa {

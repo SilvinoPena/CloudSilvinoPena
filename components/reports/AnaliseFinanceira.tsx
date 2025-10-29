@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { Empresa, NaturezaConta, TipoConta } from '../../types';
 import { Card, Input } from '../ui';
 import ReportRow from './ReportRow';
-import { getIndicadoresFinanceiros, formatCurrency, calcularSaldos } from '../../services/contabilidadeService';
+import { getIndicadoresFinanceiros, formatCurrency } from '../../services/contabilidadeService';
 import { TrendingUpIcon, BanknotesIcon, ClockIcon, ArrowsRightLeftIcon, ScaleIcon, ChartBarIcon, DocumentTextIcon } from '../ui/Icons';
 import { AnalysisGroupChart } from './AnalysisGroupChart';
 import { BarChart } from './BarChart';
@@ -10,6 +10,12 @@ import { BarChart } from './BarChart';
 const formatRatio = (value: number) => isFinite(value) ? value.toFixed(2) : 'N/A';
 const formatPercent = (value: number) => isFinite(value) ? `${(value * 100).toFixed(2)}%` : 'N/A';
 const formatDays = (value: number) => isFinite(value) ? `${Math.round(value)} d` : 'N/A';
+const formatPeriodForDisplay = (period: string) => {
+    if (period === 'current') return 'Visão Atual';
+    const [year, month] = period.split('-');
+    const date = new Date(parseInt(year), parseInt(month) - 1, 1);
+    return date.toLocaleString('pt-BR', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+}
 
 interface KpiCardProps {
     title: string;
@@ -26,58 +32,75 @@ const KpiCard: React.FC<KpiCardProps> = ({ title, value, icon: Icon }) => (
 
 interface Props {
     empresa: Empresa;
-    saldos: Map<string, number>; // Expects saldosBalanco for indicators
+    saldos: Map<string, number>;
+    selectedPeriod: string;
 }
 
-const AnaliseFinanceira: React.FC<Props> = ({ empresa, saldos }) => {
-    const [selectedMonth, setSelectedMonth] = useState(new Date().toISOString().slice(0, 7));
+const AnaliseFinanceira: React.FC<Props> = ({ empresa, saldos, selectedPeriod }) => {
+    const [localSelectedMonth, setLocalSelectedMonth] = useState(new Date().toISOString().slice(0, 7));
+    const isHistoricalView = selectedPeriod !== 'current';
 
     const analiseData = useMemo(() => {
         if (!empresa) return null;
-        // The main 'saldos' prop should be the one for the balance sheet to calculate correct indicators.
         return getIndicadoresFinanceiros(empresa, saldos);
     }, [empresa, saldos]);
 
     const monthlyAnalysis = useMemo(() => {
         if (!empresa) return { topReceitas: [], topDespesas: [] };
         
-        const monthlyLancamentos = empresa.lancamentos.filter(l => !l.isDeleted && l.data.startsWith(selectedMonth));
+        const analysisMonth = isHistoricalView ? selectedPeriod : localSelectedMonth;
+
+        const monthlyLancamentos = isHistoricalView
+            ? empresa.lancamentos // Already filtered for DRE movements of the specific month
+            : empresa.lancamentos.filter(l => !l.isDeleted && l.data.startsWith(analysisMonth));
+
         if (monthlyLancamentos.length === 0) {
             return { topReceitas: [], topDespesas: [] };
         }
         
-        const monthlySaldos = calcularSaldos(empresa.planoDeContas, monthlyLancamentos);
+        const movimentos = new Map<string, number>();
+        monthlyLancamentos.forEach(l => {
+            l.partidas.forEach(p => {
+                const valor = p.tipo === 'D' ? p.valor : -p.valor; // D-C
+                movimentos.set(p.contaId, (movimentos.get(p.contaId) || 0) + valor);
+            });
+        });
 
         const revenueGroups = new Map<string, { name: string; value: number }>();
         const expenseGroups = new Map<string, { name: string; value: number }>();
 
         empresa.planoDeContas.forEach(conta => {
-            if (conta.tipo === TipoConta.ANALITICA) {
-                const saldo = Math.abs(monthlySaldos.get(conta.id) || 0);
-                if (saldo > 0.001 && conta.paiId) {
+            if (conta.tipo === TipoConta.ANALITICA && conta.paiId) {
+                const movimento = movimentos.get(conta.id) || 0;
+                if (Math.abs(movimento) > 0.001) {
                     const parent = empresa.planoDeContas.find(p => p.id === conta.paiId);
-                    if (parent && parent.tipo === TipoConta.SINTETICA) { // Garante que o pai é sintético
+                    if (parent) {
                         if (conta.natureza === NaturezaConta.RECEITA) {
-                            const group = revenueGroups.get(parent.id) || { name: parent.nome, value: 0 };
-                            // Contas redutoras diminuem o valor do grupo
-                            group.value += conta.isRedutora ? -saldo : saldo;
-                            revenueGroups.set(parent.id, group);
+                            const valorReceita = -movimento; // D-C is negative for credits, chart wants positive
+                            if (valorReceita > 0) {
+                                const group = revenueGroups.get(parent.id) || { name: parent.nome, value: 0 };
+                                group.value += valorReceita;
+                                revenueGroups.set(parent.id, group);
+                            }
                         } else if ([NaturezaConta.DESPESA, NaturezaConta.CUSTO].includes(conta.natureza)) {
-                            const group = expenseGroups.get(parent.id) || { name: parent.nome, value: 0 };
-                            group.value += saldo;
-                            expenseGroups.set(parent.id, group);
+                            const valorDespesa = movimento; // D-C is positive for debits
+                            if (valorDespesa > 0) {
+                                const group = expenseGroups.get(parent.id) || { name: parent.nome, value: 0 };
+                                group.value += valorDespesa;
+                                expenseGroups.set(parent.id, group);
+                            }
                         }
                     }
                 }
             }
         });
-
+        
         const topReceitas = Array.from(revenueGroups.values()).filter(g => g.value > 0).sort((a, b) => b.value - a.value);
         const topDespesas = Array.from(expenseGroups.values()).filter(g => g.value > 0).sort((a, b) => b.value - a.value);
 
         return { topReceitas, topDespesas };
 
-    }, [empresa, selectedMonth]);
+    }, [empresa, selectedPeriod, localSelectedMonth]);
 
 
     if (!analiseData) {
@@ -113,14 +136,19 @@ const AnaliseFinanceira: React.FC<Props> = ({ empresa, saldos }) => {
             </Card>
 
             <div className="p-4 bg-blue-50 rounded-lg flex items-center justify-between no-print">
-                <h4 className="text-lg font-semibold text-black">Análise Mensal Detalhada</h4>
-                <Input
-                    type="month"
-                    aria-label="Selecionar mês para análise"
-                    value={selectedMonth}
-                    onChange={(e) => setSelectedMonth(e.target.value)}
-                    className="w-48 bg-white"
-                />
+                <h4 className="text-lg font-semibold text-black">
+                    Análise Mensal Detalhada
+                    {isHistoricalView && ` - ${formatPeriodForDisplay(selectedPeriod)}`}
+                </h4>
+                {!isHistoricalView && (
+                    <Input
+                        type="month"
+                        aria-label="Selecionar mês para análise"
+                        value={localSelectedMonth}
+                        onChange={(e) => setLocalSelectedMonth(e.target.value)}
+                        className="w-48 bg-white"
+                    />
+                )}
             </div>
 
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

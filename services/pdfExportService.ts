@@ -1,24 +1,47 @@
+
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { Empresa, ContaContabil, TipoConta } from '../types';
 import { formatCurrency, getValoresDRE, getVariacoesDFC, calcularSaldos, getMovimentacaoContas, getIndicadoresFinanceiros } from './contabilidadeService';
+import { gerarAnaliseExecutiva } from './geminiService';
 
-const addPageHeader = (doc: jsPDF, empresa: Empresa, title: string) => {
+const getPeriodoHeader = (periodo: string): { title: string, subtitle: string } => {
+    if (periodo === 'current') {
+        return {
+            title: 'Análise de Relatórios',
+            subtitle: `Posição Atual em ${new Date().toLocaleDateString('pt-BR')}`
+        };
+    }
+    const [year, month] = periodo.split('-').map(Number);
+    const date = new Date(year, month, 0); // Correctly gets the last day of the specified month
+    const endDateString = date.toLocaleDateString('pt-BR', { timeZone: 'UTC' });
+    
+    return {
+        title: 'Análise de Relatórios',
+        subtitle: `Período de ${new Date(year, month - 1, 1).toLocaleString('pt-BR', { month: 'long', year: 'numeric', timeZone: 'UTC' })} (Posição em ${endDateString})`
+    };
+};
+
+const addPageHeader = (doc: jsPDF, empresa: Empresa, title: string, subtitle: string) => {
     doc.setFontSize(16);
     doc.setFont('helvetica', 'bold');
     doc.setTextColor(0, 0, 0);
     doc.text(empresa.razaoSocial, 14, 15);
     
     doc.setFontSize(12);
-    doc.setFont('helvetica', 'normal');
+    doc.setFont('helvetica', 'bold');
     doc.text(title, 14, 22);
+    
+    doc.setFontSize(10);
+    doc.setFont('helvetica', 'normal');
+    doc.text(subtitle, 14, 28);
     
     doc.setDrawColor(174, 214, 241); // Pastel Blue
     doc.setLineWidth(0.1);
-    doc.line(14, 25, doc.internal.pageSize.width - 14, 25);
+    doc.line(14, 32, doc.internal.pageSize.width - 14, 32);
     doc.setDrawColor(0, 0, 0); // Reset draw color
     
-    return 30; // startY for content
+    return 38; // startY for content
 };
 
 const addFooter = (doc: jsPDF) => {
@@ -39,6 +62,46 @@ const addFooter = (doc: jsPDF) => {
 const formatRatio = (value: number) => isFinite(value) ? value.toFixed(2) : 'N/A';
 const formatPercent = (value: number) => isFinite(value) ? `${(value * 100).toFixed(2)}%` : 'N/A';
 const formatDays = (value: number) => isFinite(value) ? `${Math.round(value)} d` : 'N/A';
+
+const addResumoExecutivo = (doc: jsPDF, resumo: string, startY: number) => {
+    let currentY = startY;
+    const lines = resumo.split('\n');
+    const pageWidth = doc.internal.pageSize.width;
+    const margin = 14;
+    const maxWidth = pageWidth - margin * 2;
+
+    lines.forEach(line => {
+        if (!line.trim()) { // Skip empty lines for better spacing
+            currentY += 4;
+            return;
+        }
+
+        if (currentY > doc.internal.pageSize.height - 25) { // Page break check
+            doc.addPage();
+            currentY = 20;
+        }
+
+        const isTitle = line.startsWith('**');
+        const cleanLine = line.replace(/\*\*/g, '').trim();
+
+        if (isTitle) {
+            doc.setFont('helvetica', 'bold');
+            doc.setFontSize(12);
+            currentY += 5; // Extra space before titles
+        } else {
+            doc.setFont('helvetica', 'normal');
+            doc.setFontSize(10);
+        }
+        
+        const textLines = doc.splitTextToSize(cleanLine, maxWidth);
+        doc.text(textLines, margin, currentY);
+        currentY += (textLines.length * 5); // Approximate line height
+        
+        if (isTitle) {
+            currentY += 3; // Extra space after titles
+        }
+    });
+};
 
 
 const addAnaliseFinanceira = (doc: jsPDF, empresa: Empresa, saldos: Map<string, number>, startY: number) => {
@@ -90,11 +153,11 @@ const addAnaliseFinanceira = (doc: jsPDF, empresa: Empresa, saldos: Map<string, 
     });
 }
 
-const addDRE = (doc: jsPDF, empresa: Empresa, saldos: Map<string, number>, startY: number) => {
-    const lancamentosPeriodo = empresa.lancamentos.filter(l => !l.isDeleted && !l.isEncerramento);
+const addDRE = (doc: jsPDF, empresa: Empresa, startY: number) => {
+    // Note: The 'empresa' object received here should already have its 'lancamentos'
+    // filtered for the correct period by the calling function.
     const saldosBrutos = new Map<string, number>();
-     lancamentosPeriodo.forEach(lancamento => {
-        if (lancamento.isDeleted) return;
+     empresa.lancamentos.forEach(lancamento => {
         lancamento.partidas.forEach(partida => {
             const saldoAtual = saldosBrutos.get(partida.contaId) || 0;
             const valor = partida.tipo === 'D' ? partida.valor : -partida.valor;
@@ -200,12 +263,12 @@ const addBalancoPatrimonial = (doc: jsPDF, empresa: Empresa, saldos: Map<string,
     });
 };
 
-const addDFC = (doc: jsPDF, empresa: Empresa, startY: number) => {
+const addDFC = (doc: jsPDF, empresa: Empresa, saldosFinais: Map<string, number>, startY: number) => {
+    // DFC needs period's lancamentos and final balances
     const { planoDeContas, lancamentos } = empresa;
     
-    const lancamentosPeriodo = lancamentos.filter(l => !l.isDeleted && !l.isEncerramento);
     const saldosBrutos = new Map<string, number>();
-     lancamentosPeriodo.forEach(lancamento => {
+     lancamentos.forEach(lancamento => {
         lancamento.partidas.forEach(partida => {
             const saldoAtual = saldosBrutos.get(partida.contaId) || 0;
             const valor = partida.tipo === 'D' ? partida.valor : -partida.valor;
@@ -214,7 +277,7 @@ const addDFC = (doc: jsPDF, empresa: Empresa, startY: number) => {
     });
     
     const dre = getValoresDRE(planoDeContas, saldosBrutos);
-    const variacoes = getVariacoesDFC(planoDeContas, lancamentosPeriodo);
+    const variacoes = getVariacoesDFC(planoDeContas, lancamentos);
 
     const despesaDepreciacao = planoDeContas
         .filter(c => c.tipoDRE === 'Despesa Operacional' && c.nome.toLowerCase().includes('depreciação'))
@@ -226,7 +289,6 @@ const addDFC = (doc: jsPDF, empresa: Empresa, startY: number) => {
 
     const fluxoCaixaLiquido = fco + fci + fcf;
     
-    const saldosFinais = calcularSaldos(planoDeContas, lancamentos.filter(l => !l.isDeleted));
     const saldoFinalCaixa = saldosFinais.get('1.1.1') || 0;
     const saldoInicialCaixa = saldoFinalCaixa - fluxoCaixaLiquido;
     
@@ -267,10 +329,9 @@ const addDFC = (doc: jsPDF, empresa: Empresa, startY: number) => {
     });
 };
 
-const addDMPL = (doc: jsPDF, empresa: Empresa, startY: number) => {
-    const { planoDeContas, lancamentos } = empresa;
+const addDMPL = (doc: jsPDF, empresa: Empresa, saldosFinais: Map<string, number>, lancamentosPeriodo: any[], startY: number) => {
+    const { planoDeContas } = empresa;
 
-    const lancamentosPeriodo = lancamentos.filter(l => !l.isDeleted && !l.isEncerramento);
     const saldosBrutosPeriodo = new Map<string, number>();
     lancamentosPeriodo.forEach(l => {
         l.partidas.forEach(p => {
@@ -280,8 +341,6 @@ const addDMPL = (doc: jsPDF, empresa: Empresa, startY: number) => {
         });
     });
     
-    const saldosFinais = calcularSaldos(planoDeContas, lancamentos.filter(l => !l.isDeleted));
-
     const resultadoExercicio = getValoresDRE(planoDeContas, saldosBrutosPeriodo).lucroLiquido;
     const movCapitalSocial = getMovimentacaoContas('3.1', planoDeContas, lancamentosPeriodo);
 
@@ -319,39 +378,65 @@ const addDMPL = (doc: jsPDF, empresa: Empresa, startY: number) => {
     });
 }
 
-export async function exportarRelatoriosPDF(empresa: Empresa) {
+export async function exportarRelatoriosPDF(empresa: Empresa, periodo: string) {
     const doc = new jsPDF();
-    // Start with a clean slate of pages
     doc.deletePage(1);
     let startY;
+    const { title, subtitle } = getPeriodoHeader(periodo);
 
-    const saldosBalanco = calcularSaldos(empresa.planoDeContas, empresa.lancamentos.filter(l => !l.isDeleted));
+    // --- Data Calculation based on period ---
+    const allLancamentos = empresa.lancamentos;
+    let lancamentosParaBP, lancamentosParaDRE;
 
-    // Análise Financeira
+    if (periodo === 'current') {
+        lancamentosParaBP = allLancamentos.filter(l => !l.isDeleted);
+        lancamentosParaDRE = lancamentosParaBP.filter(l => !l.isEncerramento);
+    } else {
+        const [year, month] = periodo.split('-').map(Number);
+        const lastDay = new Date(year, month, 0).getDate();
+        const endDate = `${periodo}-${String(lastDay).padStart(2, '0')}`;
+        lancamentosParaBP = allLancamentos.filter(l => !l.isDeleted && l.data <= endDate && (!l.periodoApuracao || l.periodoApuracao <= periodo));
+        lancamentosParaDRE = allLancamentos.filter(l => !l.isDeleted && l.data.startsWith(periodo) && !l.isEncerramento);
+    }
+    
+    const saldosBalanco = calcularSaldos(empresa.planoDeContas, lancamentosParaBP);
+    const empresaParaDRE = { ...empresa, lancamentos: lancamentosParaDRE };
+
+    // --- PDF Generation ---
+    let resumoExecutivo = '';
+    try {
+        const indicadores = getIndicadoresFinanceiros(empresaParaDRE, saldosBalanco);
+        resumoExecutivo = await gerarAnaliseExecutiva(indicadores);
+    } catch (e) {
+        console.error("Falha ao gerar o resumo com IA:", e);
+    }
+    
+    if (resumoExecutivo) {
+        doc.addPage();
+        startY = addPageHeader(doc, empresa, 'Resumo Executivo e Análise', subtitle);
+        addResumoExecutivo(doc, resumoExecutivo, startY);
+    }
+
     doc.addPage();
-    startY = addPageHeader(doc, empresa, 'Análise Financeira e de Indicadores');
-    addAnaliseFinanceira(doc, empresa, saldosBalanco, startY);
+    startY = addPageHeader(doc, empresa, 'Análise Financeira e de Indicadores', subtitle);
+    addAnaliseFinanceira(doc, empresaParaDRE, saldosBalanco, startY);
 
-    // DRE
     doc.addPage();
-    startY = addPageHeader(doc, empresa, 'Demonstração do Resultado do Exercício (DRE)');
-    addDRE(doc, empresa, new Map(), startY); // Pass empty map, it calculates its own balances
+    startY = addPageHeader(doc, empresa, 'Demonstração do Resultado do Exercício (DRE)', subtitle);
+    addDRE(doc, empresaParaDRE, startY);
 
-    // Balanço Patrimonial
     doc.addPage();
-    startY = addPageHeader(doc, empresa, 'Balanço Patrimonial (BP)');
+    startY = addPageHeader(doc, empresa, 'Balanço Patrimonial (BP)', subtitle);
     addBalancoPatrimonial(doc, empresa, saldosBalanco, startY);
 
-    // DFC
     doc.addPage();
-    startY = addPageHeader(doc, empresa, 'Demonstração dos Fluxos de Caixa (DFC)');
-    addDFC(doc, empresa, startY);
+    startY = addPageHeader(doc, empresa, 'Demonstração dos Fluxos de Caixa (DFC)', subtitle);
+    addDFC(doc, empresaParaDRE, saldosBalanco, startY);
 
-    // DMPL
     doc.addPage();
-    startY = addPageHeader(doc, empresa, 'Demonstração das Mutações do Patrimônio Líquido (DMPL)');
-    addDMPL(doc, empresa, startY);
+    startY = addPageHeader(doc, empresa, 'Demonstração das Mutações do Patrimônio Líquido (DMPL)', subtitle);
+    addDMPL(doc, empresa, saldosBalanco, lancamentosParaDRE, startY);
 
     addFooter(doc);
-    doc.save(`Relatorios_Contabeis_${empresa.nomeFantasia.replace(/\s/g, '_')}.pdf`);
+    doc.save(`Relatorios_${empresa.nomeFantasia.replace(/\s/g, '_')}_${periodo}.pdf`);
 }

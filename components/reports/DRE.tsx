@@ -1,20 +1,20 @@
+
+
 import React, { useMemo } from 'react';
 import { Empresa } from '../../types';
 import ReportRow from './ReportRow';
 import { getValoresDRE } from '../../services/contabilidadeService';
 
 interface Props {
-    empresa: Empresa;
-    saldos: Map<string, number>;
+    empresa: Empresa; // This should contain lancamentos filtered for the correct DRE period
 }
 
-const DRE: React.FC<Props> = ({ empresa, saldos }) => {
+const DRE: React.FC<Props> = ({ empresa }) => {
     const dre = useMemo(() => {
-        const lancamentosPeriodo = empresa.lancamentos.filter(l => !l.isDeleted && !l.isEncerramento);
         // DRE must always be calculated on the raw balances of the period's movements.
         const saldosBrutos = new Map<string, number>();
-         lancamentosPeriodo.forEach(lancamento => {
-            if (lancamento.isDeleted) return;
+         empresa.lancamentos.forEach(lancamento => {
+            // The parent component is responsible for filtering out isDeleted and isEncerramento
             lancamento.partidas.forEach(partida => {
                 const saldoAtual = saldosBrutos.get(partida.contaId) || 0;
                 const valor = partida.tipo === 'D' ? partida.valor : -partida.valor;
@@ -22,13 +22,13 @@ const DRE: React.FC<Props> = ({ empresa, saldos }) => {
             });
         });
         return getValoresDRE(empresa.planoDeContas, saldosBrutos)
-    }, [empresa, saldos]);
+    }, [empresa]);
 
     return (
         <div id="dre">
             <h3 className="text-xl font-semibold mb-4 text-center text-black">Demonstração do Resultado do Exercício</h3>
             <p className="text-center text-black mb-2">{empresa.razaoSocial}</p>
-            <p className="text-center text-sm text-black mb-6">Período Findo em 31/12/XXXX</p>
+            <p className="text-center text-sm text-black mb-6">Período de Análise</p>
              <table className="min-w-full bg-white">
                  <thead>
                     <tr>

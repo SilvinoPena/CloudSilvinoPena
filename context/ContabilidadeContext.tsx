@@ -1,3 +1,7 @@
+
+
+
+
 import React, { createContext, useReducer, useEffect } from 'react';
 import { Empresa, ContaContabil, LancamentoContabil, NaturezaConta, TipoConta, User } from '../types';
 import { PLANO_DE_CONTAS_PADRAO } from '../constants';
@@ -28,7 +32,8 @@ type Action =
   | { type: 'DELETE_CONTA'; payload: { empresaId: string, contaId: string } }
   | { type: 'REPLACE_PLANO_DE_CONTAS'; payload: { empresaId: string, novoPlano: ContaContabil[] } }
   | { type: 'RESET_PLANO_DE_CONTAS'; payload: { empresaId: string } }
-  | { type: 'DESFAZER_APURACAO'; payload: { empresaId: string } };
+  | { type: 'DESFAZER_APURACAO'; payload: { empresaId: string, periodo: string } }
+  | { type: 'ADD_MISSING_ACCOUNTS'; payload: { empresaId: string; accounts: ContaContabil[] } };
 
 
 const initialState: State = {
@@ -182,17 +187,31 @@ function contabilidadeReducer(state: State, action: Action): State {
         }
     }
     case 'DESFAZER_APURACAO': {
-        const { empresaId } = action.payload;
+        const { empresaId, periodo } = action.payload;
         return {
             ...state,
             empresas: state.empresas.map(emp => {
                 if (emp.id === empresaId) {
-                    const lancamentosFiltrados = emp.lancamentos.filter(l => !l.isEncerramento);
+                    const lancamentosFiltrados = emp.lancamentos.filter(l => l.periodoApuracao !== periodo);
                     return { ...emp, lancamentos: lancamentosFiltrados };
                 }
                 return emp;
             })
         }
+    }
+    case 'ADD_MISSING_ACCOUNTS': {
+        const { empresaId, accounts } = action.payload;
+        return {
+            ...state,
+            empresas: state.empresas.map(emp => {
+                if (emp.id === empresaId) {
+                    const existingCodes = new Set(emp.planoDeContas.map(c => c.codigo));
+                    const newAccounts = accounts.filter(acc => !existingCodes.has(acc.codigo));
+                    return { ...emp, planoDeContas: [...emp.planoDeContas, ...newAccounts] };
+                }
+                return emp;
+            })
+        };
     }
     default:
       return state;
@@ -218,12 +237,13 @@ interface ContabilidadeContextProps {
   updateLancamento: (lancamento: LancamentoContabil) => void;
   deleteLancamento: (lancamentoId: string) => void;
   restoreLancamento: (lancamentoId: string) => void;
-  desfazerApuracao: () => void;
+  desfazerApuracao: (periodo: string) => void;
   addConta: (conta: Omit<ContaContabil, 'id'>) => { success: boolean, message: string };
   updateConta: (conta: ContaContabil) => { success: boolean, message: string };
   deleteConta: (contaId: string) => { success: boolean; message: string };
   resetPlanoDeContas: () => void;
   replacePlanoDeContas: (novoPlano: ContaContabil[]) => void;
+  addMissingAccounts: (accounts: ContaContabil[]) => void;
 }
 
 export const ContabilidadeContext = createContext<ContabilidadeContextProps | undefined>(undefined);
@@ -358,9 +378,9 @@ export const ContabilidadeProvider: React.FC<{ children: React.ReactNode }> = ({
       dispatch({ type: 'RESTORE_LANCAMENTO', payload: { empresaId: state.empresaSelecionadaId, lancamentoId }});
   };
 
-  const desfazerApuracao = () => {
+  const desfazerApuracao = (periodo: string) => {
     if (!empresaSelecionada) return;
-    dispatch({ type: 'DESFAZER_APURACAO', payload: { empresaId: empresaSelecionada.id } });
+    dispatch({ type: 'DESFAZER_APURACAO', payload: { empresaId: empresaSelecionada.id, periodo } });
   }
   
   const addConta = (contaData: Omit<ContaContabil, 'id'>): { success: boolean, message: string } => {
@@ -490,13 +510,19 @@ export const ContabilidadeProvider: React.FC<{ children: React.ReactNode }> = ({
     dispatch({ type: 'REPLACE_PLANO_DE_CONTAS', payload: { empresaId: empresaSelecionada.id, novoPlano } });
   };
 
+  const addMissingAccounts = (accounts: ContaContabil[]) => {
+    if (!empresaSelecionada) return;
+    dispatch({ type: 'ADD_MISSING_ACCOUNTS', payload: { empresaId: empresaSelecionada.id, accounts } });
+  };
+
 
   return (
     <ContabilidadeContext.Provider value={{ 
         state, dispatch, isAuthenticated, currentUser, empresas, empresaSelecionada,
         registerUser, login, logout, addEmpresa, updateEmpresa, deleteEmpresa, 
         selecionarEmpresa, addLancamento, addLancamentosBatch, updateLancamento, deleteLancamento, restoreLancamento, 
-        desfazerApuracao, addConta, updateConta, deleteConta, resetPlanoDeContas, replacePlanoDeContas
+        desfazerApuracao, addConta, updateConta, deleteConta, resetPlanoDeContas, replacePlanoDeContas,
+        addMissingAccounts
     }}>
       {children}
     </ContabilidadeContext.Provider>
