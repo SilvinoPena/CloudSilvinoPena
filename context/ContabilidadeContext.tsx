@@ -3,7 +3,7 @@
 
 
 import React, { createContext, useReducer, useEffect } from 'react';
-import { Empresa, ContaContabil, LancamentoContabil, NaturezaConta, TipoConta, User } from '../types';
+import { Empresa, ContaContabil, LancamentoContabil, NaturezaConta, TipoConta, TipoDFC, User } from '../types';
 import { PLANO_DE_CONTAS_PADRAO } from '../constants';
 
 interface State {
@@ -35,13 +35,79 @@ type Action =
   | { type: 'DESFAZER_APURACAO'; payload: { empresaId: string, periodo: string } }
   | { type: 'ADD_MISSING_ACCOUNTS'; payload: { empresaId: string; accounts: ContaContabil[] } };
 
-
 const initialState: State = {
   users: [],
   currentUserId: null,
   empresas: [],
   empresaSelecionadaId: null,
 };
+
+function normalizePlanoDeContas(input: ContaContabil[]): ContaContabil[] {
+  const naturezaByFirst: Record<string, NaturezaConta> = {
+    '1': NaturezaConta.ATIVO,
+    '2': NaturezaConta.PASSIVO,
+    '3': NaturezaConta.PL,
+    '4': NaturezaConta.RECEITA,
+    '5': NaturezaConta.DESPESA,
+    '6': NaturezaConta.CUSTO,
+    '7': NaturezaConta.PL,
+  };
+  const list: ContaContabil[] = input.map((c) => ({ ...c }));
+  const byCodigo = new Map<string, ContaContabil>();
+  const byId = new Map<string, ContaContabil>();
+  for (const c of list) {
+    if (!c.id) c.id = c.codigo;
+    byCodigo.set(c.codigo, c);
+    byId.set(c.id, c);
+  }
+  const ensureParent = (code: string) => {
+    if (byCodigo.has(code)) return;
+    const parentSegs = code.split('.');
+    const firstDigit = code.charAt(0);
+    const natureza = naturezaByFirst[firstDigit] ?? NaturezaConta.DESPESA;
+    const parent: ContaContabil = {
+      id: code,
+      codigo: code,
+      nome: code,
+      descricao: code,
+      natureza,
+      tipo: TipoConta.SINTETICA,
+      paiId: null,
+      isRedutora: false,
+      tipoDRE: null,
+      tipoDFC: TipoDFC.NAO_SE_APLICA,
+    };
+    list.push(parent);
+    byCodigo.set(code, parent);
+    byId.set(parent.id, parent);
+  };
+  for (const c of list) {
+    const parts = c.codigo.split('.');
+    if (parts.length > 1) {
+      const parentCode = parts.slice(0, -1).join('.');
+      if (!byCodigo.has(parentCode)) ensureParent(parentCode);
+    }
+  }
+  for (const c of list) {
+    const parts = c.codigo.split('.');
+    if (parts.length > 1) {
+      const parentCode = parts.slice(0, -1).join('.');
+      const parent = byCodigo.get(parentCode);
+      c.paiId = parent ? parent.id : null;
+    } else {
+      c.paiId = null;
+    }
+  }
+  const parentIds = new Set<string>();
+  for (const c of list) {
+    if (c.paiId) parentIds.add(c.paiId);
+  }
+  for (const c of list) {
+    if (parentIds.has(c.id)) c.tipo = TipoConta.SINTETICA;
+  }
+  list.sort((a, b) => a.codigo.localeCompare(b.codigo));
+  return list;
+}
 
 function contabilidadeReducer(state: State, action: Action): State {
   switch (action.type) {
@@ -168,7 +234,7 @@ function contabilidadeReducer(state: State, action: Action): State {
         ...state,
         empresas: state.empresas.map(emp => {
           if (emp.id === empresaId) {
-            return { ...emp, planoDeContas: novoPlano, lancamentos: [] }; // Reset launches
+            return { ...emp, planoDeContas: normalizePlanoDeContas(novoPlano), lancamentos: [] };
           }
           return emp;
         })
@@ -180,7 +246,7 @@ function contabilidadeReducer(state: State, action: Action): State {
             ...state,
             empresas: state.empresas.map(emp => {
                 if (emp.id === empresaId) {
-                    return { ...emp, planoDeContas: PLANO_DE_CONTAS_PADRAO };
+                    return { ...emp, planoDeContas: normalizePlanoDeContas(PLANO_DE_CONTAS_PADRAO), lancamentos: [] };
                 }
                 return emp;
             })
@@ -316,20 +382,20 @@ export const ContabilidadeProvider: React.FC<{ children: React.ReactNode }> = ({
   const logout = () => {
     dispatch({ type: 'LOGOUT' });
   };
-  
+
   const addEmpresa = (empresaData: Omit<Empresa, 'id'|'userId'|'planoDeContas'|'lancamentos'>) => {
     if (!state.currentUserId) return;
     const novaEmpresa: Empresa = {
       ...empresaData,
       id: crypto.randomUUID(),
       userId: state.currentUserId,
-      planoDeContas: PLANO_DE_CONTAS_PADRAO,
+      planoDeContas: normalizePlanoDeContas(PLANO_DE_CONTAS_PADRAO),
       lancamentos: [],
     };
     dispatch({ type: 'ADD_EMPRESA', payload: novaEmpresa });
     dispatch({ type: 'SELECT_EMPRESA', payload: novaEmpresa.id });
   };
-  
+
   const updateEmpresa = (empresa: Empresa) => {
     dispatch({ type: 'UPDATE_EMPRESA', payload: empresa });
   };
